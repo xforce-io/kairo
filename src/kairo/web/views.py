@@ -2256,12 +2256,20 @@ def ref_form_file(
 
 
 @router.post("/w/{slug}/ref/{ref_id}/form/{key}/open")
-def ref_form_open(request: Request, slug: str, ref_id: str, key: str) -> JSONResponse:
-    """#88:用系统默认应用打开 form 路径(本地 console;路径仅来自 manifest)。"""
-    ws = _open(request, slug)
+def ref_form_open(
+    request: Request,
+    slug: str,
+    ref_id: str,
+    key: str,
+    home: str | None = None,
+) -> JSONResponse:
+    """#88:用系统默认应用打开 form 路径(本地 console;路径仅来自 manifest)。
+
+    `home` 与预览路由一致：Topic 里的全局 Ref 靠它解析到 global-home，
+    否则只查 workspace 内 Ref 会把 global 成员误判为不存在。
+    """
+    ws, _ = _open_topic_ref(request, slug, ref_id, home)
     t = _t(request)
-    if ref_id not in ws.list_reference_ids():
-        raise HTTPException(status_code=404, detail=t("err.reference_not_found"))
     path = _manifest_form_path(ws, ref_id, key, t)
     _open_local_path(path, t)
     return JSONResponse({"ok": True, "path": str(path)})
