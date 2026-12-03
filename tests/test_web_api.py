@@ -329,6 +329,41 @@ def test_ref_form_open_calls_system_open(tmp_path, monkeypatch):
     assert Path(called[0][1]).resolve() == dst.resolve()
 
 
+def test_global_ref_form_open_carries_home(tmp_path, monkeypatch):
+    """Topic 里的 global Ref：HTML 附件可「打开」，hx-post 必须带 home=global。"""
+    from pathlib import Path
+
+    from kairo.refs import add_global_ref, add_tag, create_tag, set_include_tags
+
+    called = []
+
+    def fake_popen(cmd, **kwargs):
+        called.append(cmd)
+        return type("P", (), {"pid": 0})()
+
+    monkeypatch.setattr("kairo.web.views.subprocess.Popen", fake_popen)
+    monkeypatch.setattr("kairo.web.views.sys.platform", "darwin")
+
+    Workspace.init(tmp_path / "ws", topic="ws")
+    create_tag(tmp_path, "ws")
+    set_include_tags(tmp_path, "ws", ["ws"])
+    dst = tmp_path / "report.html"
+    dst.write_text("<html><body>report</body></html>")
+    rid = add_global_ref(tmp_path, [dst], ref_id="global-html")
+    add_tag(tmp_path, home="global", ref_id=rid, tag="ws")
+
+    client = _client(tmp_path)
+    page = client.get(f"/w/ws/ref/{rid}", params={"home": "global"})
+    assert page.status_code == 200
+    assert f"/w/ws/ref/{rid}/form/0/open?home=global" in page.text
+    assert 'class="mf-prev">Open</span>' in page.text
+
+    r = client.post(f"/w/ws/ref/{rid}/form/0/open", params={"home": "global"})
+    assert r.status_code == 200 and r.json()["ok"] is True
+    assert called and called[0][0] == "open"
+    assert Path(called[0][1]).resolve() == dst.resolve()
+
+
 def test_target_meta_shows_status_and_previews(tmp_path, monkeypatch):
     # 选产物 → 右栏出状态元信息;OOB 预览正文进 #reader
     _ws_with_step(tmp_path, monkeypatch)
