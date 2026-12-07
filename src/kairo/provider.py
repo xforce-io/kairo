@@ -2,9 +2,9 @@
 
 #4:从「`complete(prompt)->str` 模型缝」升级为「`run(config)->artifacts` agent 缝」。
 agent 靠往 `artifact_dir` 写文件来通信;外壳(rules/engine)只编排与记账。
-backend:StubProvider(测试)/ GrokProvider / OpenAICompatibleProvider /
-ClaudeCodeProvider / CodexProvider。
-auto 偏好:Codex → Grok → Claude → OpenAI-compatible → Stub;
+backend:StubProvider(测试)/ GrokProvider / DroidProvider /
+OpenAICompatibleProvider / ClaudeCodeProvider / CodexProvider。
+auto 偏好:Codex → Grok → Claude → Droid → OpenAI-compatible → Stub;
 材料路径会跳过不支持授读的候选(openai-compatible)。Grok 读 cwd 工作集(#350)。
 显式 provider 不过滤,无能力者仍按契约 fail-closed。
 """
@@ -349,6 +349,41 @@ def resolve_codex_provider_config() -> dict[str, str]:
 def _codex_provider() -> CodexProvider:
     cfg = resolve_codex_provider_config()
     return CodexProvider(
+        model=cfg["model"],
+        reasoning_effort=cfg["reasoning_effort"],
+    )
+
+
+def resolve_droid_provider_config() -> dict[str, str]:
+    """解析 machine-local Droid CLI 约束。
+
+    未配置则空串:调用时不传 -m / -r,跟随 Droid 自己的默认模型与
+    reasoning effort(~/.factory/settings.json sessionDefaultSettings)。
+    """
+    path = _config_path()
+    section: dict = {}
+    if path.is_file():
+        section = (tomllib.loads(path.read_text()).get("provider") or {}).get(
+            "droid"
+        ) or {}
+
+    def _value(key: str) -> str:
+        env_name = str(section.get(f"{key}_env") or "").strip()
+        if env_name:
+            env_value = os.environ.get(env_name)
+            if env_value:
+                return env_value.strip()
+        return str(section.get(key) or "").strip()
+
+    return {
+        "model": _value("model"),
+        "reasoning_effort": _value("reasoning_effort"),
+    }
+
+
+def _droid_provider() -> DroidProvider:
+    cfg = resolve_droid_provider_config()
+    return DroidProvider(
         model=cfg["model"],
         reasoning_effort=cfg["reasoning_effort"],
     )
@@ -885,10 +920,109 @@ class GrokProvider:
         )
 
 
+def _droid_final_text(stdout_file: Path) -> str:
+    """Return the final assistant text from droid exec `-o json`.
+
+    droid 只输出一条 `type=result` 记录;`result` 是最后一轮 assistant 文本
+    (过程叙述在 num_turns 里,不会拼进来,这点与 grok 的聚合 `text` 不同)。
+    失败记录带 is_error/subtype,必须在落产物前拦截。
+    """
+    result_line: dict | None = None
+    for raw in stdout_file.read_text().splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"droid stdout 非 JSON:{stdout_file}: {exc}") from exc
+        if not isinstance(data, dict):
+            continue
+        if data.get("type") == "error":
+            raise RuntimeError(f"droid 报错:{data.get('message')!r}")
+        if data.get("type") == "result":
+            result_line = data
+    if result_line is None:
+        raise RuntimeError(f"droid stdout 缺 result 行:{stdout_file}")
+    if result_line.get("is_error") or result_line.get("subtype") not in (
+        None,
+        "success",
+    ):
+        raise RuntimeError(
+            f"droid 结束于 {result_line.get('subtype')!r}:"
+            f"{result_line.get('result')!r}"
+        )
+    text = result_line.get("result")
+    if not isinstance(text, str) or not text.strip():
+        raise RuntimeError("droid result 行缺最终文本")
+    return text
+
+
+class DroidProvider:
+    """驱动 `droid exec` CLI。agent 在 artifact_dir(cwd)里写文件。runner 可注入便于测试。
+
+    model / reasoning_effort 为空时不传 `-m` / `-r`,跟随 Droid 自己的默认值
+    (~/.factory/settings.json sessionDefaultSettings)。
+    `--auto medium`:`--auto low` 实测连 artifact 写盘都被拒(insufficient
+    permission),而 digest 必须能把正文落进 cwd。
+    `--disable-builtin-skills`:digest/compose 的 persona 是自足的,Factory 内置
+    skills 只会带入无关指令,不参与 kairo 的产物契约。
+    droid 的 Read 可读绝对路径(受授权级别约束),故 read_dirs 无需额外 flag。
+    """
+
+    name = "droid"
+    supports_read_dirs = True
+    supports_project_cli = True
+
+    def __init__(
+        self, model: str = "", reasoning_effort: str = "", runner=None
+    ) -> None:
+        self.model = model
+        self.reasoning_effort = reasoning_effort
+        self._runner = runner or _default_cli_runner
+
+    def run(self, config: AgentConfig, signal=None) -> AgentResult:
+        config.artifact_dir.mkdir(parents=True, exist_ok=True)
+        prompt = f"{config.persona}\n\n---\n\n{config.context}"
+        prompt_file = config.artifact_dir / "_prompt.md"
+        prompt_file.write_text(prompt)
+        stdout_file = config.artifact_dir / "_droid_stdout.json"
+        args = [
+            "exec",
+            "-f",
+            "_prompt.md",
+            "--auto",
+            "medium",
+            "--disable-builtin-skills",
+            "--output-format",
+            "json",
+        ]
+        if self.model.strip():
+            args += ["-m", self.model]
+        if self.reasoning_effort.strip():
+            args += ["-r", self.reasoning_effort]
+        self._runner(
+            "droid",
+            args,
+            cwd=config.artifact_dir,
+            input=None,
+            stdout_file=stdout_file,
+            timeout=config.timeout_s,
+        )
+        if not stdout_file.exists():
+            raise RuntimeError(f"droid 无 stdout 输出:{stdout_file}")
+        result = _droid_final_text(stdout_file)
+        (config.artifact_dir / (config.artifact or "output.md")).write_text(result)
+        return AgentResult(
+            artifacts=_scan_artifacts(config.artifact_dir), result_text=result
+        )
+
+
 _BACKENDS = {
     "stub": StubProvider,
     "claude-code": ClaudeCodeProvider,
     "codex": CodexProvider,
+    "droid": DroidProvider,
     "grok": GrokProvider,
 }
 
@@ -916,7 +1050,7 @@ def _cli_available(cmd: str) -> bool:
 def select_provider(*, require_read_dirs: bool = False):
     """选 backend:强制配置不变;auto 按偏好顺序取首个满足任务能力者。
 
-    auto:Codex → Grok → Claude → OpenAI-compatible → Stub。
+    auto:Codex → Grok → Claude → Droid → OpenAI-compatible → Stub。
     require_read_dirs=True 时跳过不支持材料读取的候选,不做调用失败后的切换。
     """
     if os.environ.get("KAIRO_STUB"):
@@ -932,6 +1066,8 @@ def select_provider(*, require_read_dirs: bool = False):
             return provider
         if explicit == "codex":
             return _codex_provider()
+        if explicit == "droid":
+            return _droid_provider()
         return _BACKENDS.get(explicit, StubProvider)()
 
     def eligible(candidate) -> bool:
@@ -947,6 +1083,10 @@ def select_provider(*, require_read_dirs: bool = False):
             return candidate
     if _cli_available("claude"):
         candidate = ClaudeCodeProvider()
+        if eligible(candidate):
+            return candidate
+    if _cli_available("droid"):
+        candidate = _droid_provider()
         if eligible(candidate):
             return candidate
     candidate = _openai_provider_from_config()

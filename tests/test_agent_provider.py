@@ -14,6 +14,7 @@ from kairo.provider import (
     AgentResult,
     ClaudeCodeProvider,
     CodexProvider,
+    DroidProvider,
     GrokProvider,
     OpenAICompatibleProvider,
     StubProvider,
@@ -845,3 +846,217 @@ def test_codex_provider_raises_when_no_last_message(tmp_path):
             )
         )
     assert not (tmp_path / "out.md").exists()
+
+
+# ---- DroidProvider(driving `droid exec`,注入 runner)----
+
+
+def _droid_json(final: str, *, narration: str | None = None) -> str:
+    """Mimic `droid exec -o json`: final `type=result` line only (plus optional turn)."""
+    lines = []
+    if narration is not None:
+        lines.append(
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": narration}],
+                    },
+                },
+                ensure_ascii=False,
+            )
+        )
+    lines.append(
+        json.dumps(
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "duration_ms": 1200,
+                "num_turns": 2,
+                "result": final,
+                "session_id": "s-1",
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            },
+            ensure_ascii=False,
+        )
+    )
+    return "\n".join(lines) + "\n"
+
+
+def test_droid_provider_invokes_cli_and_reads_result_text(tmp_path):
+    calls = []
+
+    def fake_runner(cmd, args, *, cwd, input, stdout_file=None, timeout=None):
+        calls.append((cmd, args, input, timeout, cwd))
+        Path(stdout_file).write_text(_droid_json("DROID 纪要"))
+
+    p = DroidProvider(model="custom:deepseek-v4-flash-0", runner=fake_runner)
+    res = p.run(
+        AgentConfig(
+            persona="你是X",
+            context="材料Y",
+            artifact_dir=tmp_path,
+            model="custom:deepseek-v4-flash-0",
+            artifact="digest.md",
+            timeout_s=30,
+            read_dirs=[tmp_path / "corpus"],
+        )
+    )
+    cmd, args, sent, timeout, cwd = calls[0]
+    assert cmd == "droid"
+    assert "exec" in args
+    assert "-f" in args and "_prompt.md" in args
+    assert "--output-format" in args and "json" in args
+    assert "-m" in args and args[args.index("-m") + 1] == "custom:deepseek-v4-flash-0"
+    assert sent is None
+    assert timeout == 30
+    assert Path(cwd) == tmp_path
+    prompt_blob = " ".join(str(a) for a in args) + "\n" + (sent or "")
+    assert "材料Y" not in prompt_blob
+    written = (tmp_path / "_prompt.md").read_text()
+    assert "你是X" in written and "材料Y" in written
+    out = tmp_path / "digest.md"
+    assert out in res.artifacts
+    assert out.read_text() == "DROID 纪要"
+    assert res.result_text == "DROID 纪要"
+    names = {Path(a).name for a in res.artifacts}
+    assert "_prompt.md" not in names and "_droid_stdout.json" not in names
+
+
+def test_droid_provider_uses_medium_autonomy_and_no_unsafe_bypass(tmp_path):
+    """落产物需要 medium;绝不能滑到 high / skip-permissions-unsafe。"""
+    calls = []
+
+    def fake_runner(cmd, args, *, cwd, input, stdout_file=None, timeout=None):
+        calls.append(args)
+        Path(stdout_file).write_text(_droid_json("OK"))
+
+    DroidProvider(runner=fake_runner).run(
+        AgentConfig(
+            persona="P",
+            context="C",
+            artifact_dir=tmp_path,
+            model="",
+            artifact="out.md",
+        )
+    )
+    args = calls[0]
+    assert args[args.index("--auto") + 1] == "medium"
+    assert "--skip-permissions-unsafe" not in args
+    assert "--auto" in args and args.count("--auto") == 1
+    assert "--disable-builtin-skills" in args
+
+
+def test_droid_provider_omits_model_flag_when_unconfigured(tmp_path):
+    """未配置 → 不传 -m,跟随 Droid 自己的默认模型。"""
+    calls = []
+
+    def fake_runner(cmd, args, *, cwd, input, stdout_file=None, timeout=None):
+        calls.append(args)
+        Path(stdout_file).write_text(_droid_json("OK"))
+
+    DroidProvider(runner=fake_runner).run(
+        AgentConfig(
+            persona="P",
+            context="C",
+            artifact_dir=tmp_path,
+            model="",
+            artifact="out.md",
+        )
+    )
+    args = calls[0]
+    assert "-m" not in args
+    assert "-r" not in args
+
+
+def test_droid_provider_passes_reasoning_effort(tmp_path):
+    calls = []
+
+    def fake_runner(cmd, args, *, cwd, input, stdout_file=None, timeout=None):
+        calls.append(args)
+        Path(stdout_file).write_text(_droid_json("OK"))
+
+    DroidProvider(reasoning_effort="low", runner=fake_runner).run(
+        AgentConfig(
+            persona="P",
+            context="C",
+            artifact_dir=tmp_path,
+            model="",
+            artifact="out.md",
+        )
+    )
+    args = calls[0]
+    assert args[args.index("-r") + 1] == "low"
+
+
+def test_droid_provider_takes_only_result_line(tmp_path):
+    """过程叙述不得进入产物:只取 result 行的最终文本。"""
+
+    def fake_runner(cmd, args, *, cwd, input, stdout_file=None, timeout=None):
+        Path(stdout_file).write_text(_droid_json("最终纪要", narration="我先看一下材料"))
+
+    res = DroidProvider(runner=fake_runner).run(
+        AgentConfig(
+            persona="P",
+            context="C",
+            artifact_dir=tmp_path,
+            model="",
+            artifact="out.md",
+        )
+    )
+    assert res.result_text == "最终纪要"
+    assert (tmp_path / "out.md").read_text() == "最终纪要"
+    assert "我先看一下材料" not in (tmp_path / "out.md").read_text()
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        {"type": "result", "subtype": "failure", "is_error": True, "result": "Exec ended early: insufficient permission to proceed."},
+        {"type": "result", "subtype": "success", "is_error": True, "result": "boom"},
+        {"type": "result", "subtype": "success", "is_error": False, "result": "   "},
+        {"type": "error", "message": "auth failed"},
+    ],
+)
+def test_droid_provider_raises_and_writes_nothing_on_failure(tmp_path, line):
+    def fake_runner(cmd, args, *, cwd, input, stdout_file=None, timeout=None):
+        Path(stdout_file).write_text(json.dumps(line, ensure_ascii=False) + "\n")
+
+    with pytest.raises(RuntimeError):
+        DroidProvider(runner=fake_runner).run(
+            AgentConfig(
+                persona="P",
+                context="C",
+                artifact_dir=tmp_path,
+                model="",
+                artifact="out.md",
+            )
+        )
+    assert not (tmp_path / "out.md").exists()
+
+
+def test_droid_provider_raises_when_stdout_missing(tmp_path):
+    def fake_runner(cmd, args, *, cwd, input, stdout_file=None, timeout=None):
+        pass  # 模拟 droid 没有输出
+
+    with pytest.raises(RuntimeError):
+        DroidProvider(runner=fake_runner).run(
+            AgentConfig(
+                persona="P",
+                context="C",
+                artifact_dir=tmp_path,
+                model="",
+                artifact="out.md",
+            )
+        )
+    assert not (tmp_path / "out.md").exists()
+
+
+def test_droid_provider_identity():
+    p = DroidProvider()
+    assert p.name == "droid"
+    assert p.model == ""
+    assert p.supports_read_dirs is True
+    assert p.supports_project_cli is True

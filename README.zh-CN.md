@@ -177,19 +177,24 @@ api_key_env = "OPENAI_API_KEY"
 model = "gpt-5.6-terra"
 reasoning_effort = "medium"
 
+[provider.droid]
+# 省略 model / reasoning_effort 即跟随 Droid 自己的默认模型与 effort
+model = "custom:deepseek-v4-flash-0"
+reasoning_effort = "low"
+
 [agent]
 timeout_s = 1800
 https_proxy = "http://127.0.0.1:6478"
 no_proxy = "localhost,127.0.0.1,::1"
 ```
 
-`[provider.codex] model` 会传给 `codex exec -m`，钉死 kairo run/step 用的模型，不跟随 `~/.codex/config.toml` 的默认模型。未配置则不传 `-m`。`reasoning_effort` 传给 `codex exec -c model_reasoning_effort=…`。`[agent] timeout_s` 是 digest / compose / 其它 CLI agent 的默认超时（调用未显式传 timeout 时）；未配置则 600 秒。`kairo run --ref` 之后的机器 note 固定走 `grok` + `--reasoning-effort low`，超时用 `[agent] note_timeout_s`（默认 120 秒），不跟随 auto/Codex，也不占用 digest 超时。`[agent] https_proxy` / `no_proxy` 会注入 CLI agent 子进程（grok/codex/claude），即使 serve 父进程已 unset 代理变量。
+`[provider.codex] model` 会传给 `codex exec -m`，钉死 kairo run/step 用的模型，不跟随 `~/.codex/config.toml` 的默认模型。未配置则不传 `-m`。`reasoning_effort` 传给 `codex exec -c model_reasoning_effort=…`。`[provider.droid] model` / `reasoning_effort` 分别传给 `droid exec -m` / `-r`；两项都省略时不传，digest / compose 直接用 Droid 自己的默认模型（`~/.factory/settings.json` 的 `sessionDefaultSettings`，本机当前为 `custom:deepseek-v4-flash-0`）。Droid 以 `--auto medium` 运行（`--auto low` 实测连写 artifact 都被拒），并加 `--disable-builtin-skills` 避免 Factory 内置 skills 干扰产物契约。`[agent] timeout_s` 是 digest / compose / 其它 CLI agent 的默认超时（调用未显式传 timeout 时）；未配置则 600 秒。`kairo run --ref` 之后的机器 note 固定走 `droid`，跟随 Droid 自己的默认模型（不传 `-m` / `-r`），超时用 `[agent] note_timeout_s`（默认 120 秒），不跟随 auto/Codex，也不占用 digest 超时。`[agent] https_proxy` / `no_proxy` 会注入 CLI agent 子进程（grok/droid/codex/claude），即使 serve 父进程已 unset 代理变量。
 
-Provider 选择顺序：`KAIRO_STUB` → 显式 `KAIRO_PROVIDER` → auto 候选 `codex` CLI → `grok` CLI → `claude` CLI → 已配置 `[provider.openai]` → stub。需要读取材料的命令会跳过不支持授读的候选，所以有效 auto 顺序为 Codex → Grok → Claude → stub；其它命令保留完整偏好顺序。Grok 读取已 stage 进 cwd 的工作集（`--allow Read`），不授权 cwd 外目录。选中的 provider 失败后不跨 provider 重试。可用 `KAIRO_PROVIDER=openai` / `claude-code` / `grok` / `codex` 强制指定（见 [#61](https://github.com/xforce-io/kairo/issues/61) / [#153](https://github.com/xforce-io/kairo/issues/153) / [#160](https://github.com/xforce-io/kairo/issues/160) / [#350](https://github.com/xforce-io/kairo/issues/350)）。
+Provider 选择顺序：`KAIRO_STUB` → 显式 `KAIRO_PROVIDER` → auto 候选 `codex` CLI → `grok` CLI → `claude` CLI → `droid` CLI → 已配置 `[provider.openai]` → stub。需要读取材料的命令会跳过不支持授读的候选，所以有效 auto 顺序为 Codex → Grok → Claude → Droid → stub；其它命令保留完整偏好顺序。Grok 读取已 stage 进 cwd 的工作集（`--allow Read`），不授权 cwd 外目录。选中的 provider 失败后不跨 provider 重试。可用 `KAIRO_PROVIDER=openai` / `claude-code` / `grok` / `codex` / `droid` 强制指定（见 [#61](https://github.com/xforce-io/kairo/issues/61) / [#153](https://github.com/xforce-io/kairo/issues/153) / [#160](https://github.com/xforce-io/kairo/issues/160) / [#350](https://github.com/xforce-io/kairo/issues/350)）。
 
 ## 技术栈
 
-Python + uv；`AgentProvider` 缝（`run(config)→artifacts`，backend：stub / grok / openai-compatible / claude-code / codex），无 audit。详见 Issue [#4](https://github.com/xforce-io/kairo/issues/4)、[#54](https://github.com/xforce-io/kairo/issues/54) 与 [#61](https://github.com/xforce-io/kairo/issues/61)。
+Python + uv；`AgentProvider` 缝（`run(config)→artifacts`，backend：stub / grok / droid / openai-compatible / claude-code / codex），无 audit。详见 Issue [#4](https://github.com/xforce-io/kairo/issues/4)、[#54](https://github.com/xforce-io/kairo/issues/54) 与 [#61](https://github.com/xforce-io/kairo/issues/61)。
 
 ## Web Console（可选）
 
