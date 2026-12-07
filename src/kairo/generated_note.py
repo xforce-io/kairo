@@ -91,10 +91,11 @@ def resolve_note_timeout_cap() -> int:
 
 
 def select_note_provider(*, runner=None):
-    from kairo.provider import GrokProvider, StubProvider
+    from kairo.provider import DroidProvider, StubProvider
     if os.environ.get("KAIRO_STUB"):
         return StubProvider()
-    return GrokProvider(reasoning_effort="low", runner=runner)
+    # 不钉 model / reasoning_effort:note 跟随 Droid 自己的默认模型。
+    return DroidProvider(runner=runner)
 
 
 def generation_path(ws, ref_id: str) -> Path:

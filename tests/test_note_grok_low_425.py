@@ -1,4 +1,8 @@
-"""#425: machine notes pin grok + reasoning effort low and a short timeout_cap."""
+"""#425: machine notes have their own provider and a short timeout_cap.
+
+Originally pinned grok + low effort; now notes run on droid with droid's own
+default model (no `-m` / `-r`), while the timeout cap stays independent.
+"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -13,14 +17,14 @@ from kairo.generated_note import (
 )
 from kairo.provider import (
     CodexProvider,
-    GrokProvider,
+    DroidProvider,
     StubProvider,
     resolve_agent_timeout_s,
     resolve_cli_timeout,
     select_provider,
 )
 from kairo.workspace import Workspace
-from test_agent_provider import _grok_ndjson
+from test_agent_provider import _droid_json
 from test_run_ref_generated_note_423 import _NoteProvider, _show
 
 runner = CliRunner()
@@ -59,18 +63,19 @@ def test_default_note_timeout_cap_is_at_most_120():
     assert resolve_note_timeout_cap() == DEFAULT_NOTE_TIMEOUT_CAP_S
 
 
-def test_select_note_provider_pins_grok_low_not_auto_or_env(monkeypatch):
+def test_select_note_provider_uses_droid_defaults_not_auto_or_env(monkeypatch):
     monkeypatch.delenv("KAIRO_STUB", raising=False)
     monkeypatch.setenv("KAIRO_PROVIDER", "codex")
     monkeypatch.setattr(
-        "kairo.provider._cli_available", lambda cmd: cmd in {"codex", "grok"}
+        "kairo.provider._cli_available", lambda cmd: cmd in {"codex", "grok", "droid"}
     )
     digest = select_provider(require_read_dirs=True)
     assert isinstance(digest, CodexProvider)
     note = select_note_provider()
-    assert isinstance(note, GrokProvider)
-    assert note.reasoning_effort == "low"
-    assert note.name == "grok"
+    assert isinstance(note, DroidProvider)
+    assert note.model == ""  # 不钉模型 → 跟随 Droid 默认
+    assert note.reasoning_effort == ""
+    assert note.name == "droid"
 
 
 def test_select_note_provider_keeps_stub_override(monkeypatch):
@@ -93,7 +98,7 @@ def test_note_timeout_cap_is_configurable(tmp_path, monkeypatch):
     assert resolve_note_timeout_cap() == 60
 
 
-def test_s1_run_ref_note_argv_is_grok_low_not_digest_codex(tmp_path, monkeypatch):
+def test_s1_run_ref_note_argv_is_droid_default_not_digest_codex(tmp_path, monkeypatch):
     _serve, ws = _ws(tmp_path, monkeypatch)
     ref_id = _add_text(ws, tmp_path, "a.txt", "纪要材料")
     digest_provider = _NoteProvider("should-not-write-note")
@@ -103,7 +108,7 @@ def test_s1_run_ref_note_argv_is_grok_low_not_digest_codex(tmp_path, monkeypatch
         seen["cmd"] = cmd
         seen["args"] = list(args)
         seen["timeout"] = timeout
-        Path(stdout_file).write_text(_grok_ndjson("**机器**：短记\n"))
+        Path(stdout_file).write_text(_droid_json("**机器**：短记\n"))
 
     _bind_digest(monkeypatch, digest_provider)
     monkeypatch.setenv("KAIRO_PROVIDER", "codex")
@@ -111,9 +116,12 @@ def test_s1_run_ref_note_argv_is_grok_low_not_digest_codex(tmp_path, monkeypatch
 
     result = runner.invoke(app, ["run", "--ref", ref_id])
     assert result.exit_code == 0, result.output + result.stderr
-    assert seen["cmd"] == "grok"
+    assert seen["cmd"] == "droid"
     args = seen["args"]
-    assert args[args.index("--reasoning-effort") + 1] == "low"
+    # 不钉模型 / effort → 跟随 Droid 默认
+    assert "-m" not in args
+    assert "-r" not in args
+    assert args[args.index("--auto") + 1] == "medium"
     assert digest_provider.contexts == []
     shown = _show(ref_id)
     assert shown["count"] == 1
@@ -132,14 +140,14 @@ def test_s2_note_uses_default_timeout_cap_not_agent_timeout(tmp_path, monkeypatc
     def fake_runner(cmd, args, *, cwd, input, stdout_file=None, timeout=None):
         seen["cmd"] = cmd
         seen["timeout"] = timeout
-        Path(stdout_file).write_text(_grok_ndjson("**短**：超时笔记\n"))
+        Path(stdout_file).write_text(_droid_json("**短**：超时笔记\n"))
 
     _bind_digest(monkeypatch, digest_provider)
     monkeypatch.setattr("kairo.provider._default_cli_runner", fake_runner)
 
     result = runner.invoke(app, ["run", "--ref", ref_id])
     assert result.exit_code == 0, result.output + result.stderr
-    assert seen["cmd"] == "grok"
+    assert seen["cmd"] == "droid"
     assert seen["timeout"] == DEFAULT_NOTE_TIMEOUT_CAP_S
     assert seen["timeout"] <= 120
     assert resolve_agent_timeout_s() == 1800

@@ -3,10 +3,12 @@ from kairo.projects import select_project_agent
 from kairo.provider import (
     ClaudeCodeProvider,
     CodexProvider,
+    DroidProvider,
     GrokProvider,
     OpenAICompatibleProvider,
     StubProvider,
     resolve_codex_provider_config,
+    resolve_droid_provider_config,
     resolve_openai_provider_config,
     select_provider,
 )
@@ -349,6 +351,82 @@ def test_select_provider_codex_without_model_stays_empty(tmp_path, monkeypatch):
     selected = _auto(monkeypatch, available={"codex"})
     assert isinstance(selected, CodexProvider)
     assert selected.model == ""
+
+
+# ---- Droid:未配置即跟随 Droid 自己的默认模型 ----
+
+
+def test_resolve_droid_provider_config_from_config_toml(tmp_path, monkeypatch):
+    cfg = tmp_path / "kairo" / "config.toml"
+    cfg.parent.mkdir()
+    cfg.write_text(
+        """
+[provider.droid]
+model = "custom:deepseek-v4-flash-0"
+reasoning_effort = "low"
+""".strip()
+    )
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    assert resolve_droid_provider_config() == {
+        "model": "custom:deepseek-v4-flash-0",
+        "reasoning_effort": "low",
+    }
+
+
+def test_resolve_droid_provider_config_missing_file_is_empty(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    assert resolve_droid_provider_config() == {"model": "", "reasoning_effort": ""}
+
+
+def test_select_provider_auto_uses_droid_when_no_other_cli(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    selected = _auto(monkeypatch, available={"droid"})
+    assert isinstance(selected, DroidProvider)
+    assert selected.model == ""  # 不钉模型 → 跟随 Droid 默认
+
+
+def test_select_provider_auto_materials_accept_droid(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    selected = _auto(monkeypatch, available={"droid"}, require_read_dirs=True)
+    assert isinstance(selected, DroidProvider)
+
+
+def test_select_provider_auto_prefers_claude_over_droid(monkeypatch):
+    selected = _auto(monkeypatch, available={"claude", "droid"})
+    assert isinstance(selected, ClaudeCodeProvider)
+
+
+def test_select_provider_explicit_droid_uses_configured_model(tmp_path, monkeypatch):
+    cfg = tmp_path / "kairo" / "config.toml"
+    cfg.parent.mkdir()
+    cfg.write_text('[provider.droid]\nmodel = "custom:deepseek-v4-flash-0"\n')
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.delenv("KAIRO_STUB", raising=False)
+    monkeypatch.setenv("KAIRO_PROVIDER", "droid")
+    selected = select_provider()
+    assert isinstance(selected, DroidProvider)
+    assert selected.model == "custom:deepseek-v4-flash-0"
+
+
+def test_select_provider_explicit_droid_without_config_follows_default(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.delenv("KAIRO_STUB", raising=False)
+    monkeypatch.setenv("KAIRO_PROVIDER", "droid")
+    selected = select_provider()
+    assert isinstance(selected, DroidProvider)
+    assert selected.model == ""
+    assert selected.reasoning_effort == ""
+
+
+def test_select_project_agent_accepts_droid(monkeypatch):
+    monkeypatch.delenv("KAIRO_STUB", raising=False)
+    monkeypatch.delenv("KAIRO_PROJECT_AGENT", raising=False)
+    monkeypatch.setenv("KAIRO_PROVIDER", "droid")
+    selected = select_project_agent()
+    assert isinstance(selected, DroidProvider)
+    assert selected.supports_project_cli is True
 
 
 # ---- #390 select_project_agent accepts Grok; KAIRO_PROJECT_AGENT stays override-only ----

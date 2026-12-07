@@ -88,7 +88,7 @@ def doctor_lines(*, home: Path | None = None) -> list[str]:
         if name == "stub":
             lines.append(
                 f"provider: {name}  ⚠ step 不会真算。"
-                " 配 grok CLI / [provider.openai] / claude CLI，或设 KAIRO_PROVIDER"
+                " 配 grok / droid CLI / [provider.openai] / claude CLI，或设 KAIRO_PROVIDER"
             )
         else:
             bits: list[str] = []
